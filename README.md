@@ -31,6 +31,8 @@ name is first-come and permanent, so this crate took a qualified one.
 `[lib] name` keeps the import path, so every `use mdstore::…` reads the
 same and only the dependency line carries the registry name.
 
+See the [quickstart](docs/quickstart.md) to parse a markdown file and serialize changes back.
+
 ## Documents
 
 `Document<T>` holds typed frontmatter and a string body. The
