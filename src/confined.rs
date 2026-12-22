@@ -109,7 +109,9 @@ thread_local! {
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        HELD.with(|held| held.borrow_mut().remove(&self.key));
+        // try_with: a guard dropped while the thread's locals are torn
+        // down has no record left to clear.
+        let _ = HELD.try_with(|held| held.borrow_mut().remove(&self.key));
     }
 }
 
@@ -1337,6 +1339,34 @@ mod lock_tests {
         let _held = store.lock().unwrap();
         let again = StoreDir::open(store.root()).unwrap();
         assert!(matches!(again.lock(), Err(Error::LockHeld { .. })));
+    }
+
+    /// Clones of one handle share its open directory. Two threads that
+    /// lock through clones still exclude each other, so each lock must
+    /// open the directory again rather than duplicate the shared one.
+    #[test]
+    fn clones_of_one_handle_exclude_each_other() {
+        let (_base, store) = store("clones");
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|who| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for i in 0..100 {
+                        let _lock = store.lock().unwrap();
+                        let mut text = store.read("doc.md").unwrap();
+                        std::thread::yield_now();
+                        text.push_str(&format!("{who}{i}\n"));
+                        store.write("doc.md", &text).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let lines = store.read("doc.md").unwrap().lines().count();
+        assert_eq!(lines, 200, "every writer's line survives");
     }
 
     /// Dropping the guard releases the lock, for this thread and for

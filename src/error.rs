@@ -73,7 +73,9 @@ pub enum Error {
     /// second time would wait on itself forever, so the second call is
     /// refused. A caller that sees this has a locked method calling
     /// another locked method.
-    #[error("the write lock on {root} is already held by this thread")]
+    #[error(
+        "this thread already holds the write lock on {root}. Take the lock only in the outer function."
+    )]
     LockHeld { root: String },
 }
 
