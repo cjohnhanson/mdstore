@@ -2,6 +2,8 @@
 name = "mdstore-core"
 version = "0.6.1"
 edition = "2024"
+# StoreDir::lock uses std::fs::File::lock, stable since 1.89.
+rust-version = "1.89"
 description = "Generic frontmattered markdown document store"
 license = "MIT"
 repository = "https://github.com/cjohnhanson/mdstore"
