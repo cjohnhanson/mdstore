@@ -1,0 +1,5 @@
+signoff[review-tests] PASS a8c96e3015b3 not applicable: diff adds only the .tisket issue file okbt, no source or test file changed
+signoff[review-docs] PASS a8c96e3015b3 checked confined.rs lines 238 to 382 and README.md against main f88a699, and the Cargo.lock lines in tisket d04c1bb, almanac main and zettel main; tisket check reports no problem
+signoff[review-code] PASS a8c96e3015b3 not applicable: no source, build or CI file in the diff, only one issue markdown file
+signoff[review-deps] PASS a8c96e3015b3 not applicable: no manifest or lockfile change in the diff; diataxis 0.1.1 to mdstore-core 0.5.0 claim verified in three lockfiles
+signoff[review-usability] PASS a8c96e3015b3 each acceptance line names an API doc, README example or lockfile state a stranger can check; no process wording, employer name, home path or assistant credit in diff or commit
