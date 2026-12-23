@@ -1,6 +1,6 @@
 [package]
 name = "mdstore-core"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 # StoreDir::lock uses std::fs::File::lock, stable since 1.89.
 rust-version = "1.89"
