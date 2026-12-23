@@ -223,6 +223,15 @@ impl StoreDir {
     /// Taking the lock again on the same thread while the guard lives
     /// returns [`Error::LockHeld`] instead of waiting on itself.
     pub fn lock(&self) -> Result<StoreLock> {
+        // `open_dir` uses `O_PATH` on Linux, and flock refuses an
+        // `O_PATH` descriptor with EBADF. A read-only open has no
+        // `O_PATH`.
+        #[cfg(unix)]
+        let file = self
+            .dir
+            .open_with(Self::at(""), OpenOptions::new().read(true))?
+            .into_std();
+        #[cfg(not(unix))]
         let file = self.dir.open_dir(Self::at(""))?.into_std_file();
         #[cfg(unix)]
         let key = lock_key(&file)?;
