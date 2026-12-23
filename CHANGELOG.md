@@ -24,6 +24,22 @@
   `std::fs::File::lock`. Consumers that declare an older `rust-version`
   in Cargo.toml must raise it to use this release.
 
+### Fixed
+
+- `StoreDir::write` now preserves an existing regular file's read,
+  write and execute permission bits for owner, group and others.
+  Previously, a write replaced the file with one using the default
+  mode, typically changing `0600` to `0644` and making a private
+  document readable by every account on the machine. The new file
+  belongs to the writer; its setuid, setgid and sticky bits stay off,
+  as with `cp`. New files and writes over symlinks use the default
+  mode.
+- `document::parse` now preserves indentation on the first body line.
+  Previously, trimming the whole body removed that indentation,
+  turning an indented code block into a paragraph on the next save.
+  Parsing now removes only surrounding blank lines and trailing
+  whitespace.
+
 ## 0.6.1
 
 Version 0.6.0 never reached crates.io. In Cargo.toml, `version = "0.6"`
