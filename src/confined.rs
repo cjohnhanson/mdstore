@@ -66,6 +66,23 @@ use cap_std::fs::{Dir, OpenOptions};
 use crate::error::{Error, Result};
 use crate::store::{Scan, ScanEntry};
 
+/// The options for an exclusive create of a staged file. With `kept`,
+/// the create takes that mode, so no other account can open the staged
+/// file while it holds a wider default mode. An open file stays
+/// readable after a later chmod.
+fn staged_options(kept: Option<&cap_std::fs::Permissions>) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(perms) = kept {
+        use cap_std::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        options.mode(perms.mode());
+    }
+    #[cfg(not(unix))]
+    let _ = kept;
+    options
+}
+
 /// One store's directory, and the authority to read and write inside
 /// it.
 ///
@@ -331,20 +348,39 @@ impl StoreDir {
 
         let temp = Self::stage_name(parent, name, unique);
 
+        // The rename puts the staged file in place of the old one, so
+        // the staged file takes the old one's permissions. A document
+        // kept private at 0600 stays 0600. Only a regular file passes
+        // its mode on: a symlink's own mode is 0777 on Linux. The
+        // setuid, setgid and sticky bits stay off, as `cp` drops them
+        // for a file the writer now owns.
+        let existing = self.dir.symlink_metadata(rel).ok().filter(|m| m.is_file());
+        let kept = existing.map(|meta| {
+            let mut perms = meta.permissions();
+            #[cfg(unix)]
+            {
+                use cap_std::fs::PermissionsExt as _;
+                perms.set_mode(perms.mode() & 0o777);
+            }
+            perms
+        });
+
         // The exclusive create is the point where this call takes
         // ownership of the staging name. Before it succeeds the file
         // belongs to whoever else is mid-write there, and the error
         // path must not remove it. Removing it destroyed that writer's
         // staged content.
-        let mut file = match self
-            .dir
-            .open_with(&temp, OpenOptions::new().write(true).create_new(true))
-        {
+        let mut file = match self.dir.open_with(&temp, &staged_options(kept.as_ref())) {
             Ok(file) => file,
             Err(e) => return Err(self.io_error(&temp, &e)),
         };
 
         let staged = (|| -> std::io::Result<()> {
+            // The umask can narrow the create mode, so set the exact
+            // bits again.
+            if let Some(perms) = kept {
+                file.set_permissions(perms)?;
+            }
             file.write_all(contents.as_bytes())?;
             file.sync_all()
         })();
@@ -1294,6 +1330,101 @@ mod tests {
         // problem, not a dirent-type one.
         let scan = f.store.scan("docs").unwrap();
         assert_eq!(scan.entries.len(), 2);
+    }
+
+    /// A write replaces the file with a new one. The new file used to
+    /// take the default mode, so a document kept private became
+    /// readable by every account on the machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_keeps_the_mode_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new("keepmode");
+        let path = f.base.join("store/docs/note.md");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        f.store.write("docs/note.md", "changed").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o}");
+        assert_eq!(f.store.read("docs/note.md").unwrap(), "changed");
+    }
+
+    /// The umask narrows the create mode, so a group-writable document
+    /// keeps its group write bit only because the mode is set again
+    /// after the create. A umask of 0 would hide a regression here.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_keeps_a_mode_the_umask_would_narrow() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new("umask");
+        let path = f.base.join("store/docs/note.md");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        f.store.write("docs/note.md", "changed").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666, "mode {mode:o}");
+    }
+
+    /// The staged file is created with the kept mode, before any
+    /// contents or chmod, so no other account can open it under the
+    /// default mode.
+    #[cfg(unix)]
+    #[test]
+    fn the_staged_file_is_created_with_the_kept_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new("createmode");
+        let perms = cap_std::fs::Permissions::from_std(std::fs::Permissions::from_mode(0o600));
+
+        drop(
+            f.store
+                .dir
+                .open_with("docs/staged.tmp", &staged_options(Some(&perms)))
+                .unwrap(),
+        );
+
+        let staged = f.base.join("store/docs/staged.tmp");
+        let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o}");
+    }
+
+    /// A symlink's own mode is 0777 on Linux and 0755 on macOS. A write
+    /// over a link must not pass that mode to the new file, or the
+    /// document turns executable, and on Linux world-writable.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_over_a_symlink_does_not_take_the_link_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new("linkmode");
+        let link = f.base.join("store/docs/link.md");
+        std::os::unix::fs::symlink("note.md", &link).unwrap();
+
+        f.store.write("docs/link.md", "changed").unwrap();
+
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.is_file());
+        let mode = meta.permissions().mode() & 0o7777;
+        assert_eq!(mode & 0o111, 0, "mode {mode:o}");
+        assert_eq!(mode & 0o002, 0, "mode {mode:o}");
+    }
+
+    /// The writer owns the new file, so a setuid or setgid bit on the
+    /// old one is not carried over.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_drops_the_setuid_and_setgid_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new("setid");
+        let path = f.base.join("store/docs/note.md");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o6640)).unwrap();
+
+        // Empty contents make no write(2) call, so the kernel does not
+        // clear the bits and only the mask can.
+        f.store.write("docs/note.md", "").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640, "mode {mode:o}");
     }
 }
 

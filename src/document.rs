@@ -159,8 +159,21 @@ pub fn parse_with<T: DeserializeOwned>(content: &str, fence: Fence) -> Result<Do
 
     Ok(Document {
         frontmatter,
-        body: body.trim().to_string(),
+        body: trim_body(body).to_string(),
     })
+}
+
+/// Drop the blank lines around a body. Indentation on its first line
+/// is text, such as an indented code block, so it stays.
+fn trim_body(body: &str) -> &str {
+    let mut rest = body;
+    while let Some(end) = rest.find('\n') {
+        if !rest[..end].trim().is_empty() {
+            break;
+        }
+        rest = &rest[end + 1..];
+    }
+    rest.trim_end()
 }
 
 /// Parse a document in whichever form it is written, and say which.
@@ -553,5 +566,21 @@ mod tests {
         let (frontmatter, body) = split_with(content, Fence::Comment).unwrap();
         assert_eq!(frontmatter, "name: probe\ndescription: \"a: b\"");
         assert_eq!(body, "Body here.");
+    }
+
+    /// An indented first line is a code block in markdown. Trimming the
+    /// whole body turned it into a paragraph on the next save.
+    #[test]
+    fn parse_keeps_the_first_body_line_indented() {
+        let content = "---\ntitle: T\ntags: []\n---\n\n    let x = 1;\n    let y = 2;\n";
+        let doc: Document<TestFrontmatter> = parse(content).unwrap();
+        assert_eq!(doc.body, "    let x = 1;\n    let y = 2;");
+    }
+
+    #[test]
+    fn parse_drops_blank_lines_around_the_body() {
+        let content = "---\ntitle: T\ntags: []\n---\n\n  \n\nBody.\n\n\n";
+        let doc: Document<TestFrontmatter> = parse(content).unwrap();
+        assert_eq!(doc.body, "Body.");
     }
 }
