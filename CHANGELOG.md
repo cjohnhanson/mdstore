@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `StoreDir::lock` waits for the store's write lock and returns a
+  `StoreLock` guard. Hold it while reading, changing, and writing a
+  document so concurrent processes or threads do not lose each other's
+  changes. The guard releases the lock when it drops and cannot move
+  to another thread. Readers need no lock; each write is an atomic
+  rename. The lock uses an exclusive flock on a new open of the store
+  directory, so no lock file appears in the store. The operating
+  system releases it when the process exits.
+
+- `Error::LockHeld { root }` reports a second lock request from the
+  thread that already holds the store's lock, instead of waiting on
+  itself forever. `Error` is already `#[non_exhaustive]`, so the variant
+  is additive. No existing signature changes.
+
+### Changed
+
+- The minimum supported Rust version is now 1.89, which stabilizes
+  `std::fs::File::lock`. Consumers that declare an older `rust-version`
+  in Cargo.toml must raise it to use this release.
+
 ## 0.6.1
 
 Version 0.6.0 never reached crates.io. In Cargo.toml, `version = "0.6"`

@@ -82,6 +82,55 @@ pub struct StoreDir {
     dir: std::sync::Arc<Dir>,
 }
 
+/// A held store write lock. Dropping it releases the lock.
+///
+/// The guard stays on the thread that took it: the record of which
+/// stores a thread holds is per thread, so a guard dropped elsewhere
+/// would clear the wrong record.
+#[derive(Debug)]
+#[must_use = "the lock is released when the guard drops"]
+pub struct StoreLock {
+    /// The locked open of the store directory. Closing it on drop
+    /// releases the lock.
+    _file: std::fs::File,
+    key: LockKey,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// Which directory a lock covers: device and inode, so two paths to
+/// one directory name one lock.
+type LockKey = (u64, u64);
+
+thread_local! {
+    /// The stores this thread holds the write lock on.
+    static HELD: std::cell::RefCell<std::collections::HashSet<LockKey>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // try_with: a guard dropped while the thread's locals are torn
+        // down has no record left to clear.
+        let _ = HELD.try_with(|held| held.borrow_mut().remove(&self.key));
+    }
+}
+
+#[cfg(unix)]
+fn lock_key(file: &std::fs::File) -> Result<LockKey> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// Without an inode, the root path names the directory.
+#[cfg(not(unix))]
+fn lock_key_from_root(root: &Path) -> LockKey {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut hasher);
+    (0, hasher.finish())
+}
+
 /// Two handles are the same store when they name the same root.
 impl PartialEq for StoreDir {
     fn eq(&self, other: &Self) -> bool {
@@ -155,6 +204,51 @@ impl StoreDir {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Hold this store's write lock until the returned guard drops.
+    ///
+    /// A consumer that reads a document, changes it, and writes it back
+    /// takes this lock first, so two processes doing that at once
+    /// cannot lose each other's change. Readers need no lock: every
+    /// write is an atomic rename.
+    ///
+    /// The lock is an exclusive `flock` on a fresh open of the store
+    /// directory itself, so no lock file appears in the store. A fresh
+    /// open is a new open file description, which makes two threads of
+    /// one process exclude each other as two processes do. The kernel
+    /// releases the lock when the process exits, so a crash leaves no
+    /// stale lock. The call blocks until the lock is free.
+    ///
+    /// Taking the lock again on the same thread while the guard lives
+    /// returns [`Error::LockHeld`] instead of waiting on itself.
+    pub fn lock(&self) -> Result<StoreLock> {
+        // `open_dir` uses `O_PATH` on Linux, and flock refuses an
+        // `O_PATH` descriptor with EBADF. A read-only open has no
+        // `O_PATH`.
+        #[cfg(unix)]
+        let file = self
+            .dir
+            .open_with(Self::at(""), OpenOptions::new().read(true))?
+            .into_std();
+        #[cfg(not(unix))]
+        let file = self.dir.open_dir(Self::at(""))?.into_std_file();
+        #[cfg(unix)]
+        let key = lock_key(&file)?;
+        #[cfg(not(unix))]
+        let key = lock_key_from_root(&self.root);
+        if HELD.with(|held| held.borrow().contains(&key)) {
+            return Err(Error::LockHeld {
+                root: self.root.display().to_string(),
+            });
+        }
+        file.lock()?;
+        HELD.with(|held| held.borrow_mut().insert(key));
+        Ok(StoreLock {
+            _file: file,
+            key,
+            _not_send: std::marker::PhantomData,
+        })
     }
 
     /// Read one document.
@@ -1200,5 +1294,119 @@ mod tests {
         // problem, not a dirent-type one.
         let scan = f.store.scan("docs").unwrap();
         assert_eq!(scan.entries.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn store(tag: &str) -> (PathBuf, StoreDir) {
+        let base = std::env::temp_dir().join(format!("mdstore-lock-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("doc.md"), "").unwrap();
+        let store = StoreDir::open(&base).unwrap();
+        (base, store)
+    }
+
+    /// Two writers each read the document, add a line, and write it
+    /// back. Without the lock one writer's line is lost when the other
+    /// writes a copy it read before that line landed.
+    #[test]
+    fn locked_read_modify_write_loses_no_line() {
+        let (_base, store) = store("rmw");
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|who| {
+                // Each writer opens the store on its own, as a second
+                // process would.
+                let store = StoreDir::open(store.root()).unwrap();
+                std::thread::spawn(move || {
+                    for i in 0..100 {
+                        let _lock = store.lock().unwrap();
+                        let mut text = store.read("doc.md").unwrap();
+                        std::thread::yield_now();
+                        text.push_str(&format!("{who}{i}\n"));
+                        store.write("doc.md", &text).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let lines = store.read("doc.md").unwrap().lines().count();
+        assert_eq!(lines, 200, "every writer's line survives");
+    }
+
+    /// A second lock on the same thread would wait on the first
+    /// forever. It is refused instead.
+    #[test]
+    fn a_nested_lock_on_one_thread_is_refused() {
+        let (_base, store) = store("nested");
+        let _held = store.lock().unwrap();
+        let again = StoreDir::open(store.root()).unwrap();
+        assert!(matches!(again.lock(), Err(Error::LockHeld { .. })));
+    }
+
+    /// Clones of one handle share its open directory. Two threads that
+    /// lock through clones still exclude each other, so each lock must
+    /// open the directory again rather than duplicate the shared one.
+    #[test]
+    fn clones_of_one_handle_exclude_each_other() {
+        let (_base, store) = store("clones");
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|who| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for i in 0..100 {
+                        let _lock = store.lock().unwrap();
+                        let mut text = store.read("doc.md").unwrap();
+                        std::thread::yield_now();
+                        text.push_str(&format!("{who}{i}\n"));
+                        store.write("doc.md", &text).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let lines = store.read("doc.md").unwrap().lines().count();
+        assert_eq!(lines, 200, "every writer's line survives");
+    }
+
+    /// Dropping the guard releases the lock, for this thread and for
+    /// another one.
+    #[test]
+    fn dropping_the_guard_releases_the_lock() {
+        let (_base, store) = store("release");
+        drop(store.lock().unwrap());
+        drop(store.lock().unwrap());
+        let other = StoreDir::open(store.root()).unwrap();
+        std::thread::spawn(move || drop(other.lock().unwrap()))
+            .join()
+            .unwrap();
+    }
+
+    /// The lock leaves nothing behind in the store.
+    #[test]
+    fn the_lock_creates_no_file() {
+        let (base, store) = store("nofile");
+        let before: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let held = store.lock().unwrap();
+        let during: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        drop(held);
+        assert_eq!(before, during);
     }
 }

@@ -68,6 +68,15 @@ pub enum Error {
         "store config format {found} is newer than this build supports ({supported}) — upgrade the tool"
     )]
     UnsupportedFormat { found: u32, supported: u32 },
+
+    /// This thread already holds the store's write lock. Taking it a
+    /// second time would wait on itself forever, so the second call is
+    /// refused. A caller that sees this has a locked method calling
+    /// another locked method.
+    #[error(
+        "this thread already holds the write lock on {root}. Take the lock only in the outer function."
+    )]
+    LockHeld { root: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
